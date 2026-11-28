@@ -940,6 +940,112 @@ def test_nvml_offers_no_hot_spot_it_cannot_read() -> None:
     assert [amd.provides(q) for q in ("hotspot", "mem_temp")] == [True, True]
 
 
+def test_nvml_temp_recovers_handle_on_gpu_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lost NVML handle across sleep resets the runtime and recovers."""
+    from types import SimpleNamespace
+
+    from trcc.adapters.sensors import nvml
+
+    class _NvmlLost(Exception):
+        value = 15
+
+    calls = {"reset": 0, "init": 0, "handle": 0, "temp": 0}
+    old_handle, new_handle = object(), object()
+
+    def fake_reset() -> None:
+        calls["reset"] += 1
+
+    def fake_init() -> bool:
+        calls["init"] += 1
+        return True
+
+    def get_handle(idx: int) -> object:
+        calls["handle"] += 1
+        assert idx == 0
+        return new_handle
+
+    def get_temp(handle: object, _sensor: int) -> int:
+        calls["temp"] += 1
+        if handle is old_handle:
+            raise _NvmlLost("gpu lost")
+        assert handle is new_handle
+        return 61
+
+    fake_pynvml = SimpleNamespace(
+        NVML_ERROR_UNINITIALIZED=1,
+        NVML_ERROR_GPU_IS_LOST=15,
+        NVML_TEMPERATURE_GPU=0,
+        nvmlDeviceGetHandleByIndex=get_handle,
+        nvmlDeviceGetTemperature=get_temp,
+    )
+    monkeypatch.setattr(nvml, "pynvml", fake_pynvml)
+    monkeypatch.setattr(nvml._runtime, "reset", fake_reset)
+    monkeypatch.setattr(nvml._runtime, "ensure_init", fake_init)
+
+    gpu = nvml.NvidiaGpu(0, old_handle)
+    assert gpu.temp() == 61.0
+    assert gpu._handle is new_handle
+    assert calls == {"reset": 1, "init": 1, "handle": 1, "temp": 2}
+
+
+def test_nvml_fan_rpm_caches_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drivers without nvmlDeviceGetFanSpeedRPM are only probed once."""
+    from types import SimpleNamespace
+
+    from trcc.adapters.sensors import nvml
+
+    class _NotSupported(Exception):
+        value = 3
+
+    calls = 0
+
+    def get_fan_rpm(_handle: object) -> int:
+        nonlocal calls
+        calls += 1
+        raise _NotSupported("unsupported")
+
+    fake_pynvml = SimpleNamespace(
+        NVML_ERROR_NOT_SUPPORTED=3,
+        NVML_ERROR_FUNCTION_NOT_FOUND=12,
+        nvmlDeviceGetFanSpeedRPM=get_fan_rpm,
+    )
+    monkeypatch.setattr(nvml, "pynvml", fake_pynvml)
+
+    gpu = nvml.NvidiaGpu(0, object())
+    assert gpu.fan_rpm() is None
+    assert gpu.fan_rpm() is None
+    assert calls == 1
+
+
+def test_nvml_vram_total_cached_from_vram_used(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reading vram_used populates vram_total without a second NVML call."""
+    from types import SimpleNamespace
+
+    from trcc.adapters.sensors import nvml
+
+    calls = 0
+    mib = 1024 * 1024
+
+    def get_mem_info(_handle: object) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(used=2048 * mib, total=8192 * mib)
+
+    fake_pynvml = SimpleNamespace(nvmlDeviceGetMemoryInfo=get_mem_info)
+    monkeypatch.setattr(nvml, "pynvml", fake_pynvml)
+
+    gpu = nvml.NvidiaGpu(0, object())
+    assert gpu.vram_used() == 2048.0
+    assert gpu.vram_total() == 8192.0
+    assert calls == 1
+
+
 def test_none_values_omitted_from_flat_dict() -> None:
     """Source returning None for a reading must not produce an entry."""
     cpu = FakeCpu()

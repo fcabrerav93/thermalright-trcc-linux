@@ -170,6 +170,20 @@ class _NvmlRuntime:
             log.warning("NVML init failed: %s — if this machine has an NVIDIA "
                         "GPU: %s", e, _nvml_fix_hint(e, self._pynvml))
 
+    def reset(self) -> None:
+        """Shut down NVML so post-resume or late-driver discovery starts fresh."""
+        if self._pynvml is None:
+            return
+        with self._lock:
+            if self._initialized:
+                try:
+                    self._pynvml.nvmlShutdown()
+                except Exception as e:
+                    log.debug("nvmlShutdown failed during reset: %s", e)
+            self._initialized = False
+            self._error = None
+            log.info("NVML runtime reset for re-initialization")
+
     def state(self) -> tuple[bool, bool, str | None]:
         """``(reader_available, initialized, last_error)`` for this runtime.
 
@@ -210,6 +224,21 @@ def nvml_init_state() -> tuple[bool, bool, str | None]:
     return state
 
 
+def reset_nvml() -> None:
+    """Reset the shared NVML runtime (used on suspend/resume recovery)."""
+    log.debug("reset_nvml")
+    _runtime.reset()
+
+
+def _is_lost_nvml_error(e: Exception, module: Any) -> bool:
+    code = getattr(e, "value", None)
+    uninit = getattr(module, "NVML_ERROR_UNINITIALIZED", 1)
+    gpu_lost = getattr(module, "NVML_ERROR_GPU_IS_LOST", 15)
+    lost = code in (uninit, gpu_lost)
+    log.debug("_is_lost_nvml_error: code=%s -> %s", code, lost)
+    return lost
+
+
 def discover_nvidia_gpus() -> list[GpuSource]:
     """Return one NvidiaGpu per card NVML sees.  Empty if no NVIDIA / no driver."""
     log.info("discover_nvidia_gpus: called")
@@ -239,6 +268,8 @@ class NvidiaGpu(GpuSource):
         self._index = index
         self._handle = handle
         self._name_cache: str | None = None
+        self._vram_total_cache: float | None = None
+        self._fan_rpm_unsupported = False
 
     @property
     def key(self) -> str:
@@ -264,6 +295,21 @@ class NvidiaGpu(GpuSource):
         frame_log.debug("is_discrete")
         return True
 
+    def _recover_handle(self, e: Exception) -> bool:
+        """Reset NVML and re-acquire handle if the GPU was lost across sleep."""
+        if pynvml is None or not _is_lost_nvml_error(e, pynvml):
+            return False
+        _runtime.reset()
+        if not _runtime.ensure_init():
+            return False
+        try:
+            self._handle = pynvml.nvmlDeviceGetHandleByIndex(self._index)
+            log.info("NvidiaGpu(%d): handle recovered after NVML reset", self._index)
+            return True
+        except Exception as e:
+            log.debug("NvidiaGpu(%d): handle recovery failed: %s", self._index, e)
+            return False
+
     def temp(self) -> float | None:
         frame_log.debug("temp: idx=%d", self._index)
         if pynvml is None:
@@ -271,7 +317,13 @@ class NvidiaGpu(GpuSource):
         try:
             return float(pynvml.nvmlDeviceGetTemperature(
                 self._handle, pynvml.NVML_TEMPERATURE_GPU))
-        except Exception:
+        except Exception as e:
+            if self._recover_handle(e):
+                try:
+                    return float(pynvml.nvmlDeviceGetTemperature(
+                        self._handle, pynvml.NVML_TEMPERATURE_GPU))
+                except Exception:
+                    pass
             recurring_failure(log, "nvmlDeviceGetTemperature(%d) failed", self._index)
             return None
 
@@ -320,11 +372,15 @@ class NvidiaGpu(GpuSource):
         # Only recent drivers export nvmlDeviceGetFanSpeedRPM; older ones raise
         # FunctionNotFound, and GPUFAN then falls back to the duty percent.
         frame_log.debug("fan_rpm: idx=%d", self._index)
-        if pynvml is None:
+        if pynvml is None or self._fan_rpm_unsupported:
             return None
         try:
             return float(pynvml.nvmlDeviceGetFanSpeedRPM(self._handle))
-        except Exception:
+        except Exception as e:
+            not_supported = getattr(pynvml, "NVML_ERROR_NOT_SUPPORTED", 3)
+            fn_not_found = getattr(pynvml, "NVML_ERROR_FUNCTION_NOT_FOUND", 12)
+            if getattr(e, "value", None) in (not_supported, fn_not_found):
+                self._fan_rpm_unsupported = True
             recurring_failure(log, "nvmlDeviceGetFanSpeedRPM(%d) failed", self._index)
             return None
 
@@ -333,17 +389,25 @@ class NvidiaGpu(GpuSource):
         if pynvml is None:
             return None
         try:
-            return float(pynvml.nvmlDeviceGetMemoryInfo(self._handle).used) / (1024 * 1024)
+            info = pynvml.nvmlDeviceGetMemoryInfo(self._handle)
+            if self._vram_total_cache is None:
+                self._vram_total_cache = float(info.total) / (1024 * 1024)
+            return float(info.used) / (1024 * 1024)
         except Exception:
             recurring_failure(log, "nvmlDeviceGetMemoryInfo.used(%d) failed", self._index)
             return None
 
     def vram_total(self) -> float | None:
         frame_log.debug("vram_total: idx=%d", self._index)
+        if self._vram_total_cache is not None:
+            return self._vram_total_cache
         if pynvml is None:
             return None
         try:
-            return float(pynvml.nvmlDeviceGetMemoryInfo(self._handle).total) / (1024 * 1024)
+            self._vram_total_cache = float(
+                pynvml.nvmlDeviceGetMemoryInfo(self._handle).total
+            ) / (1024 * 1024)
+            return self._vram_total_cache
         except Exception:
             recurring_failure(log, "nvmlDeviceGetMemoryInfo.total(%d) failed", self._index)
             return None
